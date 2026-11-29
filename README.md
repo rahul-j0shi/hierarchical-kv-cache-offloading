@@ -55,6 +55,17 @@ GPUs have **copy engines** that move data while the compute units run kernels, p
 
 When a tier fills, an **eviction policy** chooses what moves down. Least-recently-used (LRU) is the baseline. SGLang's HiCache reported 2.9–16.6% lower TTFT on agent traces with session-aware eviction compared with LRU ([LMSYS](https://lmsys.org/blog/2026-08-11-unified-radix-cache/)).
 
+### 2.8 Storage in GPU clusters
+
+The tiers below host RAM are storage systems, and GPU clouds hire for them directly. Lambda's storage roles list NVMe over Fabrics (NVMe/TCP, NVMe/IB, NVMe/RoCE), RDMA, GPUDirect Storage and parallel file systems ([Lambda](https://jobgether.com/offer/69b9747524d79271ee098dba-staff-storage-engineer)); Together AI's list Vast, Weka, Ceph and Lustre at multi-petabyte scale ([Together AI](https://www.teamblind.com/jobs/324217957)).
+
+- **NVMe over Fabrics (NVMe-oF)** exposes a remote NVMe drive as if it were local, over TCP (NVMe/TCP) or RDMA (NVMe/RoCE, NVMe/IB). Linux ships both the target (`nvmet`) and the initiator (`nvme-cli`).
+- **GPUDirect Storage** moves data between storage and GPU memory directly, bypassing a copy through host RAM.
+- **Parallel file systems** (Lustre, Weka, VAST, GPFS, BeeGFS) stripe files across many servers for aggregate throughput; **Ceph** and **S3-compatible object stores** hold datasets, checkpoints and, increasingly, shared KV caches.
+- **Shared KV stores.** Mooncake's store and LMCache's remote backends turn the KV cache into a cluster-wide tier that any server can read.
+- **DPUs** such as NVIDIA BlueField can present remote storage to the host as a local NVMe device and handle the storage protocol on the card, freeing host CPUs. This needs the hardware; the project explains where a DPU would sit rather than claiming to use one.
+- **Benchmarking.** `fio` is the standard tool for measuring storage bandwidth, IOPS and latency under a defined access pattern.
+
 ## 3. System design
 
 Six components, each independently testable.
@@ -74,12 +85,13 @@ Six components, each independently testable.
 | M2 | Paged cache | Block allocator, block table, gather-based attention | Identical outputs; memory waste measured vs contiguous |
 | M3 | Continuous batching | Many concurrent requests sharing the block pool; per-step admission | Throughput vs batch size curve; correctness per request |
 | M4 | Prefix caching | Hashed blocks, reference counting, multi-turn replay | Hit rate and TTFT reduction on a 50-conversation replay |
-| M5 | Host and NVMe tiers | Tier manager, LRU eviction, NVMe file pool | Correct output under any pool size; tier-occupancy logs |
+| M5 | Host and NVMe tiers | Tier manager, LRU eviction, NVMe file pool opened with `O_DIRECT` | Correct output under any pool size; tier-occupancy logs |
 | M6 | Asynchronous prefetch | Layer-wise background fetch | Exposed vs hidden stall time reported |
-| M7 | GPU transfer path | Device tier on a T4; pinned memory, copy stream, CUDA events | Copy bandwidth vs transfer size; overlap shown in a profiler trace |
-| M8 | Report | Benchmarks, plots, write-up | Section 5 experiments reproducible with one command |
+| M7 | Networked storage tier | NVMe/TCP target with the kernel's `nvmet` in a second VM, attached with `nvme-cli` as tier 3; an S3-compatible object tier with MinIO as tier 4; `fio` baselines for every tier | Cache works across all four tiers; per-tier bandwidth and latency from `fio` explain the measured stall times |
+| M8 | GPU transfer path | Device tier on a T4; pinned memory, copy stream, CUDA events | Copy bandwidth vs transfer size; overlap shown in a profiler trace |
+| M9 | Report | Benchmarks, plots, write-up including where GPUDirect Storage and a DPU would change the design | Section 5 experiments reproducible with one command |
 
-Model: Qwen2.5-0.5B-Instruct (12 KiB of KV per token, so tens of thousands of cached tokens fit in RAM). On the CPU workstation, the "device" tier is a capped in-memory pool; the tier logic, policies and correctness are fully exercised. Two caveats belong in the write-up. The Linux page cache will absorb NVMe reads unless files are opened with `O_DIRECT`, which hides real SSD latency. And CPU-only runs cannot reproduce PCIe or DMA behaviour, which is why M7 runs on a GPU. Expected effort: four to six weeks part-time.
+Model: Qwen2.5-0.5B-Instruct (12 KiB of KV per token, so tens of thousands of cached tokens fit in RAM). On the CPU workstation, the "device" tier is a capped in-memory pool; the tier logic, policies and correctness are fully exercised. Two caveats belong in the write-up. The Linux page cache will absorb NVMe reads unless files are opened with `O_DIRECT`, which hides real SSD latency. And CPU-only runs cannot reproduce PCIe or DMA behaviour, which is why M8 runs on a GPU. Expected effort: five to seven weeks part-time.
 
 ## 5. Evaluation
 
@@ -103,6 +115,8 @@ Model: Qwen2.5-0.5B-Instruct (12 KiB of KV per token, so tens of thousands of ca
 4. Block size: 8, 16, 32, 64 tokens; effect on waste, hit rate and copy efficiency.
 5. Transfer granularity on the T4: per-layer small copies vs contiguous multi-layer blocks, reproducing the vLLM finding.
 6. Offload vs recompute: at what context length fetching a cached prefix beats recomputing it.
+
+**Storage experiment.** Measure each tier with `fio` (sequential and random reads at the cache's block size), then compare with stall times observed in the decode loop. Report at which tier and block size prefetching stops hiding transfer time.
 
 ## 6. What you will learn and what it demonstrates
 
@@ -155,6 +169,19 @@ Model: Qwen2.5-0.5B-Instruct (12 KiB of KV per token, so tens of thousands of ca
 | LMCache, Mooncake, HiCache | Production KV caching and offloading systems |
 | GPUDirect Storage | Direct SSD-to-GPU transfers bypassing the CPU |
 | Disaggregated serving | Prefill and decode on separate workers |
+
+**Storage terms**
+
+| Term | Meaning |
+| --- | --- |
+| NVMe-oF, NVMe/TCP, NVMe/RoCE | Remote NVMe drives over a network; over TCP; over RDMA |
+| `nvmet`, `nvme-cli` | Linux NVMe-oF target; command-line initiator |
+| GPUDirect Storage | Storage-to-GPU transfers without a host-memory copy |
+| Parallel file system | Files striped across many servers (Lustre, Weka, VAST) |
+| Object storage, S3, MinIO | Key-based blob storage; its API; an open-source server |
+| IOPS | Input/output operations per second |
+| `fio` | Standard storage benchmark tool |
+| DPU storage offload | Card presents remote storage as local NVMe |
 
 **References**
 
